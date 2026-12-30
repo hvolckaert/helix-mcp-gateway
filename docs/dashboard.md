@@ -39,6 +39,19 @@ or `--no-browser` when it must not open a browser automatically. Setup accepts
 `--no-dashboard` to install and start the persistent manager without opening a
 browser.
 
+## Detached startup
+
+When setup launches a detached dashboard directly, the reported PID belongs
+to the Python worker serving the dashboard. On Windows the virtual environment
+launcher can have a different PID. Each launch passes a fresh, non-secret
+identifier to its worker. The launcher checks the product and installation
+before comparing this identifier with the response from `/api/identity`.
+
+The launch that starts the worker reports `reused: false`. A later call or a
+competing launch that finds the same installation reports `reused: true`
+with the same worker PID and URL. Existing dashboards without a launch
+identifier can still be reused. The identifier grants no access to settings.
+
 ## Editable settings
 
 The dashboard can:

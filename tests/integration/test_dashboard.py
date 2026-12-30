@@ -8,6 +8,8 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +35,7 @@ from helix_mcp.dashboard import (
     DashboardConfigurationError,
     DashboardConflictError,
     DashboardHTTPServer,
+    DashboardLaunchError,
     DashboardProcessLauncher,
     DashboardService,
 )
@@ -1945,19 +1948,26 @@ class FakeDashboardProcess:
 
     def __init__(self) -> None:
         self.waited = threading.Event()
+        self.returncode: int | None = None
+        self.terminated = False
 
     def wait(self) -> int:
         self.waited.set()
         return 0
 
-    def poll(self) -> None:
-        return None
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("worker_pid", [8_765, 9_876])
 def test_dashboard_launcher_detaches_and_waits_for_readiness(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    worker_pid: int,
 ) -> None:
     dotenv_path = _installation(tmp_path)
     captured: dict[str, object] = {}
@@ -1976,10 +1986,18 @@ def test_dashboard_launcher_detaches_and_waits_for_readiness(
         python_executable="/runtime/python",
         port=8_877,
     )
-    probes = iter([None, fake_process.pid])
+
+    def probe():
+        if "kwargs" not in captured:
+            return None
+        env = captured["kwargs"]["env"]
+        return dashboard_module._DashboardIdentity(
+            worker_pid, env[dashboard_module._DASHBOARD_LAUNCH_ENV]
+        )
+
     opened: list[str] = []
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(launcher, "_probe_pid", lambda: next(probes))
+    monkeypatch.setattr(launcher, "_probe_identity", probe)
     monkeypatch.setattr(
         dashboard_module.webbrowser,
         "open",
@@ -1989,7 +2007,7 @@ def test_dashboard_launcher_detaches_and_waits_for_readiness(
     process = launcher.start()
 
     assert process.to_dict() == {
-        "pid": 8_765,
+        "pid": worker_pid,
         "url": "http://127.0.0.1:8877/",
         "reused": False,
     }
@@ -2030,7 +2048,11 @@ def test_dashboard_launcher_reuses_the_same_installation(
         port=8_877,
     )
     opened: list[str] = []
-    monkeypatch.setattr(launcher, "_probe_pid", lambda: 4_321)
+    monkeypatch.setattr(
+        launcher,
+        "_probe_identity",
+        lambda: dashboard_module._DashboardIdentity(4_321, None),
+    )
     monkeypatch.setattr(
         subprocess,
         "Popen",
@@ -2053,34 +2075,211 @@ def test_dashboard_launcher_reuses_the_same_installation(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("product", "other-service", "another local service"),
+        ("installation_id", "another", "another Helix MCP installation"),
+        ("process_id", True, "invalid process id"),
+        ("process_id", 0, "invalid process id"),
+        ("launch_id", "invalid", "invalid launch id"),
+    ],
+)
+def test_launcher_rejects_foreign_or_invalid_identity(
+    tmp_path, monkeypatch, field, value, error
+):
+    dotenv_path = _installation(tmp_path)
+    service = DashboardService(dotenv_path)
+    identity = {**service.identity(), field: value}
+    monkeypatch.setattr(service, "identity", lambda: identity)
+    server = DashboardHTTPServer(("127.0.0.1", 0), service, "test-token")
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        launcher = DashboardProcessLauncher(
+            dotenv_path=dotenv_path,
+            errors_path=tmp_path / "errors",
+            port=server.server_port,
+        )
+        with pytest.raises(DashboardLaunchError, match=error):
+            launcher.start(open_browser=False)
+        assert launcher._process is None
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+@pytest.mark.integration
+def test_dashboard_launcher_rejects_file_in_place_of_log_directory(
+    tmp_path, monkeypatch
+):
+    errors_path = tmp_path / "errors"
+    errors_path.write_text("unchanged", encoding="utf-8")
+    launcher = DashboardProcessLauncher(
+        dotenv_path=_installation(tmp_path), errors_path=errors_path
+    )
+    monkeypatch.setattr(launcher, "_probe_identity", lambda: None)
+    with pytest.raises(DashboardLaunchError, match="not a regular directory"):
+        launcher.start(open_browser=False)
+    assert launcher._process is None
+    assert errors_path.read_text(encoding="utf-8") == "unchanged"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "outcome", ["slow", "exit", "timeout", "race", "foreign"]
+)
+def test_dashboard_launch_outcomes(tmp_path, monkeypatch, outcome):
+    launcher = DashboardProcessLauncher(
+        dotenv_path=_installation(tmp_path), errors_path=tmp_path / "errors"
+    )
+    child = FakeDashboardProcess()
+    now = 0.0
+    launch_id = None
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    def spawn(*args, **kwargs):
+        nonlocal launch_id
+        launch_id = kwargs["env"][dashboard_module._DASHBOARD_LAUNCH_ENV]
+        if outcome == "exit":
+            child.returncode = 1
+        if outcome == "race":
+            child.returncode = dashboard_module._DASHBOARD_PORT_BUSY
+        return child
+
+    def probe():
+        if launch_id is None:
+            return None
+        if outcome == "race" and now >= 1:
+            # The competing launch wins even if its reported PID happens
+            # to equal the PID the launcher saw.
+            other = ("0" if launch_id[0] != "0" else "1") + launch_id[1:]
+            return dashboard_module._DashboardIdentity(child.pid, other)
+        if outcome == "foreign":
+            raise DashboardLaunchError("another local service")
+        if outcome == "slow" and now >= 4:
+            return dashboard_module._DashboardIdentity(
+                child.pid + 1, launch_id
+            )
+        return None
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(launcher, "_probe_identity", probe)
+    monkeypatch.setattr(
+        dashboard_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: now, sleep=advance),
+    )
+    if outcome in {"slow", "race"}:
+        result = launcher.start(open_browser=False)
+        assert result.reused is (outcome == "race")
+    else:
+        expected = {
+            "exit": "stopped before becoming ready",
+            "timeout": "did not become ready in time",
+            "foreign": "another local service",
+        }
+        with pytest.raises(DashboardLaunchError, match=expected[outcome]):
+            launcher.start(open_browser=False)
+    assert child.terminated is (outcome in {"timeout", "foreign"})
+    if outcome == "timeout":
+        assert 5 <= now < 5.1
+    elif outcome == "exit":
+        assert now == 0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "concurrent", [False, True], ids=["sequential", "concurrent"]
+)
 def test_detached_dashboard_process_is_reused_end_to_end(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, concurrent: bool
 ) -> None:
     dotenv_path = _installation(tmp_path)
+    monkeypatch.setenv(dashboard_module.DASHBOARD_MODE_ENV, "test")
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    launcher = DashboardProcessLauncher(
-        dotenv_path=dotenv_path,
-        errors_path=tmp_path / "errors",
-        port=port,
-    )
-    try:
-        started = launcher.start(open_browser=False)
-        reused = DashboardProcessLauncher(
+
+    def launcher():
+        return DashboardProcessLauncher(
             dotenv_path=dotenv_path,
             errors_path=tmp_path / "errors",
             port=port,
-        ).start(open_browser=False)
+        )
+
+    first, second = launcher(), launcher()
+    try:
+        if concurrent:
+            # Both initial probes must observe the empty port before either
+            # child starts. Let the OS choose the winning process.
+            barrier = threading.Barrier(2)
+            original = DashboardProcessLauncher._probe_identity
+
+            def synchronized_probe(self):
+                identity = original(self)
+                if self._process is None:
+                    assert identity is None
+                    barrier.wait(timeout=5)
+                return identity
+
+            monkeypatch.setattr(
+                DashboardProcessLauncher, "_probe_identity", synchronized_probe
+            )
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(
+                    pool.map(
+                        lambda item: item.start(open_browser=False),
+                        (first, second),
+                    )
+                )
+            started, reused = sorted(results, key=lambda item: item.reused)
+            assert first._process is not None and second._process is not None
+            winner, loser = (
+                (second, first) if results[0].reused else (first, second)
+            )
+            assert (
+                loser._process.wait(timeout=5)
+                == dashboard_module._DASHBOARD_PORT_BUSY
+            )
+            assert winner._process.poll() is None
+            identity = winner._probe_identity()
+            assert identity is not None and identity.pid == started.pid
+        else:
+            started = first.start(open_browser=False)
+            reused = second.start(open_browser=False)
+            assert second._process is None
 
         assert started.reused is False
         assert reused.reused is True
         assert reused.pid == started.pid
         assert reused.url == started.url
     finally:
-        if launcher._process is not None:
-            launcher._process.terminate()
-            launcher._process.wait(timeout=5)
+        # Never signal a PID received over HTTP.
+        for item in (first, second):
+            process = item._process
+            if process is not None:
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=5)
+        # On Windows the redirector can exit just before the worker.
+        deadline = time.monotonic() + 5
+        while True:
+            with socket.socket() as check:
+                check.settimeout(0.25)
+                if check.connect_ex(("127.0.0.1", port)) != 0:
+                    break
+            if time.monotonic() >= deadline:
+                pytest.fail("the test dashboard is still listening")
+            time.sleep(0.05)
 
 
 @pytest.mark.integration

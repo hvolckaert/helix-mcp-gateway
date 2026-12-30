@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+- Report the first detached dashboard start correctly when a Windows virtual
+  environment launches Python through a separate process. Concurrent starts
+  now share one dashboard and report its worker PID.
+
 ## 0.19.2 - 2026-11-22
 
 - Discover AR API JARs in Developer Studio and the optional CMDB SDK in the

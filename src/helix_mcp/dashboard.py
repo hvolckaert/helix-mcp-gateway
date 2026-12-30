@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import hashlib
 import http.client
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -110,6 +112,9 @@ MAX_REQUEST_BYTES = 65_536
 MAX_FOLDER_ENTRIES = 1_000
 _CREDENTIAL_PREFIX = "HELIX_CREDENTIAL_"
 _REVISION_LENGTH = 64
+_DASHBOARD_LAUNCH_ENV = "HELIX_MCP_DASHBOARD_LAUNCH_ID"
+_DASHBOARD_PORT_BUSY = 75  # Detached worker lost the race to bind.
+_LAUNCH_ID = re.compile(r"[0-9a-f]{32}")
 _WINDOWS_CREATE_NEW_PROCESS_GROUP = 0x00000200
 _WINDOWS_DETACHED_PROCESS = 0x00000008
 _METADATA_OPERATION_TIMEOUT_SECONDS = 330
@@ -200,6 +205,12 @@ class DashboardProcess:
         return asdict(self)
 
 
+@dataclass(frozen=True, slots=True)
+class _DashboardIdentity:
+    pid: int
+    launch_id: str | None
+
+
 class DashboardProcessLauncher:
     """Start or safely reuse a dashboard independently of setup and MCP."""
 
@@ -225,10 +236,10 @@ class DashboardProcessLauncher:
         if self._process is not None:
             raise DashboardLaunchError("dashboard launcher was already used")
         url = f"http://{LOOPBACK_HOST}:{self.port}/"
-        existing_pid = self._probe_pid()
-        if existing_pid is not None:
+        existing = self._probe_identity()
+        if existing is not None:
             result = DashboardProcess(
-                pid=existing_pid,
+                pid=existing.pid,
                 url=url,
                 reused=True,
             )
@@ -248,7 +259,11 @@ class DashboardProcessLauncher:
             str(self.port),
             "--no-browser",
         ]
+        # A Windows venv launcher and its Python worker can have different
+        # PIDs. Correlate this start independently of the installation ID.
+        launch_id = secrets.token_hex(16)
         environment = os.environ.copy()
+        environment[_DASHBOARD_LAUNCH_ENV] = launch_id
         environment["PYTHONUNBUFFERED"] = "1"
         kwargs: dict[str, Any] = {
             "cwd": self.dotenv_path.parent,
@@ -282,30 +297,43 @@ class DashboardProcessLauncher:
             daemon=True,
         ).start()
 
+        try:
+            identity = self._wait_for_dashboard(process)
+        except DashboardLaunchError:
+            if process.poll() is None:
+                process.terminate()
+            raise
+
+        result = DashboardProcess(
+            pid=identity.pid,
+            url=url,
+            reused=identity.launch_id != launch_id,
+        )
+        if open_browser:
+            webbrowser.open(url)
+        return result
+
+    def _wait_for_dashboard(
+        self, process: subprocess.Popen[bytes]
+    ) -> _DashboardIdentity:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            pid = self._probe_pid()
-            if pid is not None:
-                result = DashboardProcess(
-                    pid=pid,
-                    url=url,
-                    reused=pid != process.pid,
-                )
-                if open_browser:
-                    webbrowser.open(url)
-                return result
-            if process.poll() is not None:
+            exit_code = process.poll()
+            identity = self._probe_identity()
+            if identity is not None:
+                return identity
+            # A competing worker may have bound the port but not yet
+            # started serving HTTP. Give it the remaining startup budget.
+            if exit_code not in (None, _DASHBOARD_PORT_BUSY):
                 raise DashboardLaunchError(
                     "dashboard process stopped before becoming ready"
                 )
             time.sleep(0.05)
-
-        process.terminate()
         raise DashboardLaunchError(
             "dashboard process did not become ready in time"
         )
 
-    def _probe_pid(self) -> int | None:
+    def _probe_identity(self) -> _DashboardIdentity | None:
         connection = http.client.HTTPConnection(
             LOOPBACK_HOST,
             self.port,
@@ -332,6 +360,7 @@ class DashboardProcessLauncher:
                 raise KeyError("unexpected dashboard product")
             pid = identity["process_id"]
             installation_id = identity["installation_id"]
+            launch_id = identity.get("launch_id")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             raise DashboardLaunchError(
                 "dashboard port is used by another local service"
@@ -340,20 +369,33 @@ class DashboardProcessLauncher:
             raise DashboardLaunchError(
                 "dashboard port belongs to another Helix MCP installation"
             )
-        if not isinstance(pid, int) or pid < 1:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
             raise DashboardLaunchError(
                 "dashboard returned an invalid process id"
             )
-        return pid
+        # Older and independently started dashboards have no launch ID.
+        if launch_id is not None and (
+            not isinstance(launch_id, str)
+            or not _LAUNCH_ID.fullmatch(launch_id)
+        ):
+            raise DashboardLaunchError(
+                "dashboard returned an invalid launch id"
+            )
+        return _DashboardIdentity(pid, launch_id)
 
     def _prepare_errors_path(self) -> None:
-        if self.errors_path.exists():
-            if self.errors_path.is_symlink() or not self.errors_path.is_dir():
+        try:
+            self.errors_path.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            # Another launcher can create this directory concurrently.
+            if (
+                self.errors_path.is_symlink()
+                or self.errors_path.is_junction()
+                or not self.errors_path.is_dir()
+            ):
                 raise DashboardLaunchError(
                     "dashboard error path is not a regular directory"
-                )
-        else:
-            self.errors_path.mkdir(parents=True, mode=0o700)
+                ) from None
         if os.name != "nt":
             self.errors_path.chmod(0o700)
 
@@ -1991,18 +2033,25 @@ class DashboardHTTPServer(ThreadingHTTPServer):
     """Loopback HTTP server carrying a process-local mutation token."""
 
     daemon_threads = True
+    # On Windows SO_REUSEADDR can let two workers own the same port.
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
 
     def __init__(
         self,
         address: tuple[str, int],
         service: DashboardService,
         token: str,
+        *,
+        launch_id: str | None = None,
     ) -> None:
         if address[0] not in {"127.0.0.1", "::1", "localhost"}:
             raise ValueError("dashboard must listen on loopback")
-        super().__init__(address, DashboardRequestHandler)
+        # TCPServer calls server_close even if a concurrent bind fails.
         self.service = service
         self.dashboard_token = token
+        self.launch_id = launch_id
+        super().__init__(address, DashboardRequestHandler)
 
     def server_close(self) -> None:
         """Close metadata resources before releasing the HTTP listener."""
@@ -2076,7 +2125,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 )
             return
         if path == "/api/identity":
-            self._json(HTTPStatus.OK, self.server.service.identity())
+            identity = self.server.service.identity()
+            if self.server.launch_id is not None:
+                identity["launch_id"] = self.server.launch_id
+            self._json(HTTPStatus.OK, identity)
             return
         if path == "/api/bridge/cmdb-support":
             try:
@@ -2325,6 +2377,10 @@ def dashboard_main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     if not 1 <= arguments.port <= 65_535:
         parser.error("--port must be between 1 and 65535")
+    # Consume this non-secret marker before constructing the service so it
+    # cannot be inherited by a supervisor or a later dashboard worker.
+    marker = os.environ.pop(_DASHBOARD_LAUNCH_ENV, "")
+    launch_id = marker if _LAUNCH_ID.fullmatch(marker) else None
     try:
         # Old persistent dashboard definitions may still pass --gh-command.
         # Accept it for compatibility, but migrate to the managed executable.
@@ -2337,8 +2393,15 @@ def dashboard_main(argv: Sequence[str] | None = None) -> int:
             (LOOPBACK_HOST, arguments.port),
             service,
             token=secrets.token_urlsafe(32),
+            launch_id=launch_id,
         )
     except Exception as exc:
+        if (
+            launch_id is not None
+            and isinstance(exc, OSError)
+            and exc.errno == errno.EADDRINUSE
+        ):
+            return _DASHBOARD_PORT_BUSY
         print(
             json.dumps(
                 {
