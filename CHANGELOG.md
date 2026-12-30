@@ -9,6 +9,10 @@ Semantic Versioning.
   cancellation. Preserve confirmed IDs, mark interrupted verification as
   unavailable and block repeat sends when the remote outcome is unknown.
   [Cancellation during apply](docs/form-writes.md#cancellation-during-apply)
+- Report the first detached dashboard start correctly when a Windows virtual
+  environment launches Python through a separate process. Concurrent starts
+  now share one dashboard and report its worker PID. Allow up to 15 seconds
+  for a cold Windows start under load.
 
 ## 0.19.2 - 2026-11-22
 
