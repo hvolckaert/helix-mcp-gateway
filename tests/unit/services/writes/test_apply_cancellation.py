@@ -358,3 +358,43 @@ def test_failed_cleanup_reports_storage_error_without_leaking_data(
         assert saved.plan_id not in caplog.text
 
     run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "verification"])
+def test_cancelled_native_clear_requires_positive_verification(backend, phase):
+    async def scenario():
+        _, client, dispatch, attempt, inspect = await prepare(
+            backend, "update", value=None
+        )
+        block = Suspension()
+        if phase == "dispatch":
+            dispatch.side_effect = block.hold
+        else:
+            client.verify_entry = block.hold
+        await block.interrupt(attempt())
+        saved = await inspect()
+        assert saved.status is WritePlanStatus.OUTCOME_UNKNOWN
+        assert saved.entry_id == ENTRY_ID
+        assert_cleared(saved)
+        with pytest.raises(WriteOutcomeUnknownError):
+            await attempt()
+        dispatch.assert_awaited_once()
+        assert dispatch.await_args.kwargs["values"] == {"Name": None}
+
+    run(scenario())
+
+
+def test_native_clear_read_failure_is_not_a_persistence_error(backend):
+    async def scenario():
+        _, client, dispatch, attempt, inspect = await prepare(
+            backend, "update", value=None
+        )
+        client.verify_entry = AsyncMock(side_effect=TimeoutError())
+        with pytest.raises(
+            WriteOutcomeUnknownError, match="native NULL could not be verified"
+        ):
+            await attempt()
+        assert (await inspect()).status is WritePlanStatus.OUTCOME_UNKNOWN
+        dispatch.assert_awaited_once()
+
+    run(scenario())

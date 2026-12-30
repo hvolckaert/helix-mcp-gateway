@@ -795,7 +795,7 @@ def register_mcp_tools(
         title="Plan Helix entry update",
         description=(
             "Read the current allowed values and stage a conditional update "
-            "plan for one explicit target. This does not modify Helix."
+            "plan. A single JSON null clears one optional CHAR on approval."
         ),
         annotations=_WRITE_PLAN_EXTERNAL_ANNOTATIONS,
         structured_output=True,
@@ -804,7 +804,7 @@ def register_mcp_tools(
         environment: Environment,
         form: str,
         entry_id: str,
-        values: dict[str, JsonScalar],
+        values: dict[str, JsonScalar | None],
         reason: str,
     ) -> WritePlanOutput:
         return await audit.execute(

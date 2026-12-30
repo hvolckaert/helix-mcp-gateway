@@ -1,6 +1,7 @@
 package com.bmc.arsys.api;
 
 public final class Constants {
+    public static final int AR_FIELD_OPTION_OPTIONAL = 2;
     public static final int AR_DPROP_BBOX = 3;
     public static final int AR_DPROP_VISIBLE = 4;
     public static final int AR_DPROP_ENABLE = 5;
