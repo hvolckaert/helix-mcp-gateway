@@ -260,13 +260,34 @@ change.
   optimistic timestamp and value preconditions.
 - A successful repeated apply returns the stored result without sending a
   second request.
-- A process interruption, timeout, transport error, or invalid response during
-  apply changes the plan to `outcome_unknown`; it can never be retried.
+- A lost write response leaves the plan in `outcome_unknown` and blocks
+  reapplication. After abrupt process termination, SQLite startup recovery
+  (`recover_interrupted=True`) marks remaining `applying` plans this way.
 - Terminal plans discard payloads, value fingerprints and reasons. Required
   terminal metadata remains encrypted for status and idempotency.
 - The bridge accepts at most 32 supported scalar fields per write.
 - Apply calls are rate-limited per target, share one budget across local
   managed MCP processes, and are never retried automatically.
+
+### Cancellation during apply
+
+A cancelled caller receives cancellation after the gateway finishes the local
+plan transition. The gateway never resends a write on cancellation. Check
+`get_write_plan` in the same environment before deciding how to proceed.
+
+| Cancellation point | Stored state | What to do |
+| --- | --- | --- |
+| Before acquiring the plan | Unchanged | Another caller may own it. |
+| During quota checks or CMDB endpoint reads | `failed` | No write was attempted. A new plan requires fresh approval. |
+| Waiting for the write response | `outcome_unknown` | Reconcile with an authorized read before considering a new write. |
+| Resolving a confirmed CMDB creation | `applied` | Use the reserved instance ID. The AR entry ID remains unavailable. |
+| Reading back a confirmed write | `applied` | The receipt keeps known IDs and marks verification unavailable. |
+| Saving the completed receipt | `applied` | The stored comparison is preserved. |
+
+Repeating an approved apply for an `applied` plan returns its stored receipt
+without contacting Helix. If local storage fails during cancellation, the
+gateway records `write_plan_finalization_failed`. The plan may still show
+`applying`. Check storage and reconcile the remote outcome before proceeding.
 
 `get_write_plan` inspects a plan and `cancel_write_plan` invalidates a pending
 plan. Neither modifies Helix.

@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+- Settle cancelled write plans in memory and SQLite before returning
+  cancellation. Preserve confirmed IDs, mark interrupted verification as
+  unavailable and block repeat sends when the remote outcome is unknown.
+  [Cancellation during apply](docs/form-writes.md#cancellation-during-apply)
+
 ## 0.19.2 - 2026-11-22
 
 - Discover AR API JARs in Developer Studio and the optional CMDB SDK in the

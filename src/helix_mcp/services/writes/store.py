@@ -186,6 +186,8 @@ class WritePlanStore:
     async def fail(self, plan_id: str, *, outcome_unknown: bool) -> None:
         async with self._lock:
             plan = self._required(plan_id)
+            if plan.status is not WritePlanStatus.APPLYING:
+                return
             plan.status = (
                 WritePlanStatus.OUTCOME_UNKNOWN
                 if outcome_unknown

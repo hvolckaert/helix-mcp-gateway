@@ -247,6 +247,8 @@ class PersistentWritePlanStore:
                 connection: sqlite3.Connection,
             ) -> None:
                 plan = self._required(connection, plan_id, check_expiry=False)
+                if plan.status is not WritePlanStatus.APPLYING:
+                    return
                 plan.status = (
                     WritePlanStatus.OUTCOME_UNKNOWN
                     if outcome_unknown

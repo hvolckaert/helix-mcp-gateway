@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import asyncio
+import logging
+from collections.abc import Callable, Coroutine, Mapping
+from enum import Enum, auto
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from helix_mcp.clients.arapi import (
     ArapiBridgeClient,
@@ -37,6 +40,7 @@ from helix_mcp.services.writes.errors import (
     FormWriteRateLimitError,
     FormWriteReasonRequiredError,
     WriteOutcomeUnknownError,
+    WritePlanPersistenceError,
     WritePlanStateError,
 )
 from helix_mcp.services.writes.models import (
@@ -51,13 +55,20 @@ from helix_mcp.services.writes.models import (
     WriteVerification,
 )
 from helix_mcp.services.writes.persistent_store import PersistentWritePlanStore
-from helix_mcp.services.writes.store import WritePlanStore
+from helix_mcp.services.writes.store import StoredWritePlan, WritePlanStore
 from helix_mcp.targeting import ResolvedTarget, TargetResolver
 
 _CMDB_CLASSES = {
     name.casefold(): name for name in (cmdb.CI_FORM, cmdb.RELATION_FORM)
 }
 _CMDB_IDENTITY_FIELDS = ("InstanceId", "DatasetId", "ClassId", "RequestId")
+
+
+class _ApplyPhase(Enum):
+    PREFLIGHT = auto()
+    DISPATCHED = auto()
+    CONFIRMED = auto()
+    SAVING = auto()
 
 
 class ArapiClientProvider(Protocol):
@@ -363,7 +374,10 @@ class FormWriteService:
             return acquired.reused_result
         assert acquired.plan is not None
         plan = acquired.plan
-        write_succeeded = False
+        # Only the task that acquired the plan may settle it.
+        phase = _ApplyPhase.PREFLIGHT
+        instance_id = None
+        entry_id = None
         try:
             values = _enforce_write(
                 target,
@@ -377,7 +391,6 @@ class FormWriteService:
                 target.policy.write_rate_limit_per_minute,
             )
             client = self._clients.get(target)
-            instance_id = None
             if operation is WriteOperation.CMDB_CREATE:
                 enforce_field_read_access(target, plan.form, cmdb.IDENTITY)
                 keyed = {k.casefold(): v for k, v in values.items()}
@@ -408,15 +421,17 @@ class FormWriteService:
                         raise WritePlanStateError(
                             "CMDB endpoint read unavailable"
                         ) from None
+                phase = _ApplyPhase.DISPATCHED
                 class_id = await client.create_cmdb_instance(
                     form=plan.form, values=values
                 )
-                write_succeeded = True
+                phase = _ApplyPhase.CONFIRMED
                 instance_id = reserved
                 entry_id = await _resolve_cmdb_entry(
                     client, target, plan.form, reserved, dataset, class_id
                 )
             elif operation is WriteOperation.CREATE:
+                phase = _ApplyPhase.DISPATCHED
                 entry_id = await client.create_entry(
                     form=plan.form,
                     values=values,
@@ -428,6 +443,7 @@ class FormWriteService:
                     raise WritePlanStateError(
                         "update plan needs value preconditions; create and approve a new plan"
                     )
+                phase = _ApplyPhase.DISPATCHED
                 await client.update_entry(
                     form=plan.form,
                     entry_id=plan.entry_id,
@@ -436,31 +452,58 @@ class FormWriteService:
                     values_fingerprint=plan.values_fingerprint,
                 )
                 entry_id = plan.entry_id
-            write_succeeded = True
-            result = ApplyWriteResult(
-                plan_id=plan.plan_id,
-                operation=operation.public_operation,
-                create_backend=operation.create_backend,
-                environment=target.key.environment,
-                form=plan.form,
-                status=WritePlanStatus.APPLIED,
-                entry_id=entry_id,
-                instance_id=instance_id,
-                verification=await _verify_write(
+            phase = _ApplyPhase.CONFIRMED
+            result = _receipt(
+                plan,
+                entry_id,
+                instance_id,
+                await _verify_write(
                     client, target, plan.form, entry_id, values
                 ),
             )
-            return await self._plans.complete(request.plan_id, result)
+            phase = _ApplyPhase.SAVING
+            return await _persist(self._plans.complete(plan.plan_id, result))
+        except asyncio.CancelledError as cancelled:
+            if phase is _ApplyPhase.SAVING:
+                # The protected local transition has already finished.
+                raise
+            if phase is _ApplyPhase.CONFIRMED:
+                # The remote call returned. Only the read-back was lost.
+                receipt = _receipt(
+                    plan,
+                    entry_id,
+                    instance_id,
+                    WriteVerification(
+                        status="unavailable",
+                        unverified_fields=tuple(plan.proposed_values),
+                        reason="read_failed"
+                        if entry_id
+                        else "entry_id_unavailable",
+                    ),
+                )
+                await _persist(
+                    self._plans.complete(plan.plan_id, receipt), cancelled
+                )
+            else:
+                await _persist(
+                    self._plans.fail(
+                        plan.plan_id,
+                        outcome_unknown=phase is not _ApplyPhase.PREFLIGHT,
+                    ),
+                    cancelled,
+                )
+            raise
         except ArapiBridgeConflictError:
-            await self._plans.fail(request.plan_id, outcome_unknown=False)
+            await _persist(
+                self._plans.fail(plan.plan_id, outcome_unknown=False)
+            )
             raise FormWriteConflictError(
                 "entry changed after the write plan was created"
             ) from None
         except ArapiBridgeError as error:
             outcome_unknown = _arapi_outcome_unknown(error)
-            await self._plans.fail(
-                request.plan_id,
-                outcome_unknown=outcome_unknown,
+            await _persist(
+                self._plans.fail(plan.plan_id, outcome_unknown=outcome_unknown)
             )
             if outcome_unknown:
                 raise WriteOutcomeUnknownError(
@@ -468,11 +511,11 @@ class FormWriteService:
                 ) from None
             raise
         except Exception:
-            await self._plans.fail(
-                request.plan_id,
-                outcome_unknown=write_succeeded,
+            confirmed = phase in (_ApplyPhase.CONFIRMED, _ApplyPhase.SAVING)
+            await _persist(
+                self._plans.fail(plan.plan_id, outcome_unknown=confirmed)
             )
-            if write_succeeded:
+            if confirmed:
                 raise WriteOutcomeUnknownError(
                     "write succeeded but its local result could not be "
                     "persisted; the operation cannot be retried"
@@ -487,6 +530,55 @@ class FormWriteService:
             environment=environment,
             backend=BackendKind.ARAPI,
         )
+
+
+def _receipt(
+    plan: StoredWritePlan,
+    entry_id: str | None,
+    instance_id: str | None,
+    verification: WriteVerification,
+) -> ApplyWriteResult:
+    return ApplyWriteResult(
+        plan_id=plan.plan_id,
+        operation=plan.operation.public_operation,
+        create_backend=plan.operation.create_backend,
+        environment=plan.target.environment,
+        form=plan.form,
+        status=WritePlanStatus.APPLIED,
+        entry_id=entry_id,
+        instance_id=instance_id,
+        verification=verification,
+    )
+
+
+async def _persist[T](
+    transition: Coroutine[Any, Any, T],
+    cancelled: asyncio.CancelledError | None = None,
+) -> T:
+    """Finish only the local state change before propagating cancellation."""
+    task = asyncio.create_task(transition)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            # Even a repeated cancel must not strand the transition.
+            cancelled = cancelled or exc
+        except Exception:
+            break  # Retrieve the exception below, even if cancellation won.
+    if cancelled is None:
+        return task.result()
+    if task.cancelled() or task.exception() is not None:
+        cancelled.add_note(
+            "Write plan could not be finalized. Reconcile without resending."
+        )
+        logging.getLogger(__name__).error(
+            "cancelled write plan could not be finalized",
+            extra={
+                "event": "write_plan_finalization_failed",
+                "error_code": WritePlanPersistenceError.code,
+            },
+        )
+    raise cancelled from None
 
 
 class _WriteRateLimiter:
