@@ -768,6 +768,30 @@ async def _assert_two_phase_writes(session: ClientSession) -> None:
         "updated through local E2E"
     )
 
+    before = await _get_entry(session, ENTRY_ID)
+    clear = await _plan_update(
+        session,
+        values={"Description": None},
+        reason="clear optional sample text",
+    )
+    review = await session.call_tool(
+        "get_write_plan", {"environment": "dev", "plan_id": clear["plan_id"]}
+    )
+    assert review.structured_content == {
+        **clear,
+        "provenance": review.structured_content["provenance"],
+    }
+    assert clear["current_values"] == {"Description": before["Description"]}
+    assert clear["proposed_values"] == {"Description": None}
+    assert clear["precondition"].isdigit()
+    cleared = await _apply_update(session, clear)
+    assert cleared.is_error is False
+    assert cleared.structured_content["verification"]["status"] == "matched"
+    assert await _get_entry(session, ENTRY_ID) == {
+        **before,
+        "Description": None,
+    }
+
     first = await _plan_update(
         session,
         values={"Name": "first-concurrent-update"},

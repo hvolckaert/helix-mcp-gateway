@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from helix_mcp.clients.arapi import (
     ArapiBridgeClient,
@@ -257,7 +257,7 @@ class FormWriteService:
             form=form,
             entry_id=None,
             current_values=None,
-            proposed_values=values,
+            proposed_values=dict(values),
             reason=request.reason,
             precondition=None,
         )
@@ -277,12 +277,19 @@ class FormWriteService:
             values=request.values,
             reason=request.reason,
         )
+        if None in values.values():
+            enforce_field_read_access(target, form, tuple(values))
         prepared = await self._clients.get(target).prepare_update(
             form=form,
             entry_id=request.entry_id,
             fields=tuple(values),
+            clear=None in values.values(),
         )
         current = _parse_current_values(prepared.entry.values, values)
+        if None in values.values() and not isinstance(
+            current.get(next(iter(values))), str
+        ):
+            raise WritePlanStateError("clear requires a current CHAR value")
         return await self._plans.create(
             operation=WriteOperation.UPDATE,
             target=target.key,
@@ -409,7 +416,8 @@ class FormWriteService:
                             "CMDB endpoint read unavailable"
                         ) from None
                 class_id = await client.create_cmdb_instance(
-                    form=plan.form, values=values
+                    form=plan.form,
+                    values=cast(Mapping[str, JsonScalar], values),
                 )
                 write_succeeded = True
                 instance_id = reserved
@@ -419,7 +427,7 @@ class FormWriteService:
             elif operation is WriteOperation.CREATE:
                 entry_id = await client.create_entry(
                     form=plan.form,
-                    values=values,
+                    values=cast(Mapping[str, JsonScalar], values),
                 )
             else:
                 assert plan.entry_id is not None
@@ -428,6 +436,8 @@ class FormWriteService:
                     raise WritePlanStateError(
                         "update plan needs value preconditions; create and approve a new plan"
                     )
+                if None in values.values():
+                    enforce_field_read_access(target, plan.form, tuple(values))
                 await client.update_entry(
                     form=plan.form,
                     entry_id=plan.entry_id,
@@ -450,6 +460,13 @@ class FormWriteService:
                     client, target, plan.form, entry_id, values
                 ),
             )
+            if None in values.values() and (
+                result.verification is None
+                or result.verification.status != "matched"
+            ):
+                raise WriteOutcomeUnknownError(
+                    "native NULL could not be verified"
+                )
             return await self._plans.complete(request.plan_id, result)
         except ArapiBridgeConflictError:
             await self._plans.fail(request.plan_id, outcome_unknown=False)
@@ -457,7 +474,10 @@ class FormWriteService:
                 "entry changed after the write plan was created"
             ) from None
         except ArapiBridgeError as error:
-            outcome_unknown = _arapi_outcome_unknown(error)
+            outcome_unknown = (
+                None in plan.proposed_values.values()
+                or _arapi_outcome_unknown(error)
+            )
             await self._plans.fail(
                 request.plan_id,
                 outcome_unknown=outcome_unknown,
@@ -515,14 +535,18 @@ class _WriteRateLimiter:
             raise FormWriteRateLimitError("form write rate limit was reached")
 
 
-def _enforce_write(
+def _enforce_write[T: JsonScalar | None](
     target: ResolvedTarget,
     *,
     operation: WriteOperation,
     form: str,
-    values: Mapping[str, JsonScalar],
+    values: Mapping[str, T],
     reason: str,
-) -> dict[str, JsonScalar]:
+) -> dict[str, T]:
+    if None in values.values() and (
+        operation is not WriteOperation.UPDATE or len(values) != 1
+    ):
+        raise WritePlanStateError("invalid clear plan")
     policy = target.policy
     if policy.access_mode is not AccessMode.READ_WRITE:
         raise FormWriteDisabledError(
@@ -578,7 +602,7 @@ def _enforce_write(
 
 def _parse_current_values(
     raw_values: Mapping[str, object],
-    requested: Mapping[str, JsonScalar],
+    requested: Mapping[str, JsonScalar | None],
 ) -> dict[str, JsonScalar | None]:
     by_name = {
         str(field).casefold(): value
@@ -649,7 +673,7 @@ async def _verify_write(
     target: ResolvedTarget,
     form: str,
     entry_id: str | None,
-    values: Mapping[str, JsonScalar],
+    values: Mapping[str, JsonScalar | None],
 ) -> WriteVerification:
     if entry_id is None:
         return WriteVerification(

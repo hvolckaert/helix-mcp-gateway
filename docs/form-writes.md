@@ -225,7 +225,7 @@ establish causation or trigger
 automatic correction/rollback. Asynchronous workflow or later writes may
 change the record after this observation.
 
-Read failures, unsupported values, and creates without an addressable entry
+For ordinary scalar writes, read failures, unsupported values, and creates without an addressable entry
 ID explicitly leave verification unavailable. They do not turn a confirmed
 write into a failed write or cause it to be replayed. Repeating an applied plan
 returns its stored comparison and original observation time, not a new read.
@@ -246,7 +246,7 @@ Update plans created before value fingerprints were introduced must be created
 and approved again. Python and Java must be upgraded together: checked updates
 use `/v1/entries/update-checked`, with no fallback to the old route. Old stored
 applied results remain reusable but have `verification: null`; they are not
-retroactively marked verified. Configuration and the MCP tool inputs do not
+retroactively marked verified. Existing scalar inputs and policy configuration do not
 change.
 
 ## Persistence and failure semantics
@@ -274,3 +274,53 @@ plan. Neither modifies Helix.
 Automated write tests use an in-memory AR API double. Any real write requires a
 designated non-production test record, an approved policy, and explicit human
 approval. Public documentation and evidence must contain fictional values only.
+
+## Clear one optional character field
+
+Use a JSON null as the only proposed value in `plan_update_entry`. For example,
+the following input targets a fictional fixture.
+
+```json
+{
+  "environment": "dev",
+  "form": "Sample:Form",
+  "entry_id": "000000000000001",
+  "values": {"Description": null},
+  "reason": "Remove obsolete sample description"
+}
+```
+
+1. Resolve exactly one existing entry ID. Use the existing update policy and
+   sensitive-field restrictions. The bridge checks optional CHAR metadata at
+   planning and apply. The previous value must be a readable string within
+   the bridge write limit. Create and mixed-field clears are rejected.
+2. Call `get_write_plan` with the environment and plan ID. Check the target,
+   form, ID, exact current string, Modified Date token (`precondition`),
+   proposed null, reason, expiry and digest against the intended change.
+   Cancel if anything differs. Both `""` and `"NULL"` remain string proposals
+   with distinct digests. Obtain explicit human approval for this exact plan.
+   The gateway checks ID and digest. Human consent is enforced by the caller.
+3. Call `apply_update_entry` with environment, plan ID and approved digest.
+   Under the bridge entry lock, the value fingerprint and timestamp must match.
+   The patch contains only the selected field with AR DataType.NULL. A fresh
+   getEntry must return an explicit NULL Value with null payload. Missing
+   fields, strings and unverified responses force outcome_unknown. This stricter rule applies only to explicit clears.
+4. Independently read the same ID with `get_entry` and compare the selected
+   business fields with the baseline, allowing audit changes. Stop on drift
+   or unknown outcome. Reconcile manually before considering any new plan.
+   A successful replay only returns stored status. Never retry an unknown write.
+
+The lock is local to one bridge. External writers and server workflow remain
+subject to AR timestamp precision and native concurrency checks. This is not
+an atomic server-side compare-and-swap. A server that omits NULL fields will
+leave the outcome unknown even if the change took effect.
+
+### Connector update
+
+Install the local wheel in an isolated virtual environment (force reinstall for the
+same version). Rebuild the bridge with the matching installed SDK using
+`helix-mcp-build-bridge --arapi-lib-dir <lib> --output <staged-jar>`.
+Deploy both together during an authorized maintenance window, reload the
+bridge and MCP server and refresh the client's tool discovery. Verify that
+the update values schema includes null and create excludes it. An old bridge
+cannot acknowledge clear preparation. No additional policy switch is needed.

@@ -693,12 +693,17 @@ public final class ArapiBridge {
                 includeModifiedDate(selected.ids)
             );
             long precondition = readModifiedDate(entry);
+            boolean clear = "1".equals(input.get("clear"));
+            if (clear) {
+                if (selected.ids.length != 1) throw new BadRequest();
+                checkClearField(fields, selected.ids[0]);
+            }
             return encodePreparedEntry(
                 entryId,
                 entry,
                 selected,
                 precondition,
-                WriteValueSnapshot.fingerprint(entry, fields, selected.ids)
+                WriteValueSnapshot.fingerprint(entry, fields, selected.ids), clear
             );
         }
     }
@@ -824,7 +829,7 @@ public final class ArapiBridge {
                 MAX_TIMESTAMP
             );
             List<Field> fields = loadFields(user, form);
-            Entry values = parseWriteValues(input, fields);
+            Entry values = parseUpdateValues(input, fields);
             String fingerprint = requiredText(input, "values_fingerprint", 64);
             if (!fingerprint.matches("[0-9a-f]{64}")) throw new BadRequest();
             conditionallyUpdate(
@@ -849,7 +854,7 @@ public final class ArapiBridge {
             String form = requiredText(input, "form", MAX_NAME_LENGTH);
             String entryId = requiredText(input, "entry_id", MAX_NAME_LENGTH);
             List<Field> fields = loadFields(user, form);
-            Entry expected = parseWriteValues(input, fields);
+            Entry expected = parseUpdateValues(input, fields);
             int[] ids = expected.keySet().stream().mapToInt(Integer::intValue).sorted().toArray();
             Entry observed = user.getEntry(form, entryId, ids);
             List<String> matched = new ArrayList<>();
@@ -865,6 +870,14 @@ public final class ArapiBridge {
                     continue;
                 }
                 try {
+                    if (DataType.NULL.equals(expected.get(id).getDataType())) {
+                        Value actual = observed.get(id);
+                        if (actual == null) unverified.add(name);
+                        else if (DataType.NULL.equals(actual.getDataType())
+                            && actual.getValue() == null) matched.add(name);
+                        else differing.add(name);
+                        continue;
+                    }
                     (WriteValueSnapshot.equivalent(expected.get(id), observed.get(id))
                         ? matched : differing).add(name);
                 } catch (IllegalArgumentException error) {
@@ -1036,6 +1049,31 @@ public final class ArapiBridge {
     private static Object updateLock(String form, String entryId) {
         int hash = 31 * form.hashCode() + entryId.hashCode();
         return UPDATE_LOCKS[Math.floorMod(hash, UPDATE_LOCKS.length)];
+    }
+
+    private static void checkClearField(List<Field> fields, int id) throws BadRequest {
+        for (Field field : fields) {
+            if (field.getFieldID() == id
+                && field.getFieldOption() == Constants.AR_FIELD_OPTION_OPTIONAL
+                && DataType.CHAR.equals(DataType.toDataType(field.getDataType()))) {
+                return;
+            }
+        }
+        throw new BadRequest();
+    }
+
+    private static Entry parseUpdateValues(Map<String, String> input, List<Field> fields)
+        throws BadRequest {
+        if (!"clear_char".equals(input.get("value_type_0"))) {
+            return parseWriteValues(input, fields);
+        }
+        boundedInteger(input, "value_count", 1, 1);
+        String name = requiredText(input, "field_0", MAX_NAME_LENGTH);
+        int id = resolveField(indexFields(fields), name.toLowerCase(Locale.ROOT)).getFieldID();
+        checkClearField(fields, id);
+        Entry patch = new Entry();
+        patch.put(id, new Value());
+        return patch;
     }
 
     private static Entry parseWriteValues(
@@ -2580,7 +2618,7 @@ public final class ArapiBridge {
         Entry entry,
         FieldSelection selected,
         long precondition,
-        String fingerprint
+        String fingerprint, boolean clear
     ) {
         StringBuilder output = new StringBuilder();
         output.append("{\"entry_id\":");
@@ -2598,6 +2636,7 @@ public final class ArapiBridge {
         appendJsonString(output, Long.toString(precondition));
         output.append(",\"values_fingerprint\":");
         appendJsonString(output, fingerprint);
+        if (clear) output.append(",\"clear\":true");
         output.append('}');
         return output.toString();
     }
