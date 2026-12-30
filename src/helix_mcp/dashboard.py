@@ -114,6 +114,8 @@ _CREDENTIAL_PREFIX = "HELIX_CREDENTIAL_"
 _REVISION_LENGTH = 64
 _DASHBOARD_LAUNCH_ENV = "HELIX_MCP_DASHBOARD_LAUNCH_ID"
 _DASHBOARD_PORT_BUSY = 75  # Detached worker lost the race to bind.
+# A cold Windows interpreter can take more than five seconds under load.
+_DASHBOARD_START_TIMEOUT_SECONDS = 15.0 if os.name == "nt" else 5.0
 _LAUNCH_ID = re.compile(r"[0-9a-f]{32}")
 _WINDOWS_CREATE_NEW_PROCESS_GROUP = 0x00000200
 _WINDOWS_DETACHED_PROCESS = 0x00000008
@@ -316,7 +318,7 @@ class DashboardProcessLauncher:
     def _wait_for_dashboard(
         self, process: subprocess.Popen[bytes]
     ) -> _DashboardIdentity:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _DASHBOARD_START_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             exit_code = process.poll()
             identity = self._probe_identity()

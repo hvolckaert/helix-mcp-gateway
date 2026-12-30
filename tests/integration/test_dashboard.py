@@ -2139,6 +2139,7 @@ def test_dashboard_launch_outcomes(tmp_path, monkeypatch, outcome):
         dotenv_path=_installation(tmp_path), errors_path=tmp_path / "errors"
     )
     child = FakeDashboardProcess()
+    timeout = 15.0 if os.name == "nt" else 5.0
     now = 0.0
     launch_id = None
 
@@ -2165,7 +2166,7 @@ def test_dashboard_launch_outcomes(tmp_path, monkeypatch, outcome):
             return dashboard_module._DashboardIdentity(child.pid, other)
         if outcome == "foreign":
             raise DashboardLaunchError("another local service")
-        if outcome == "slow" and now >= 4:
+        if outcome == "slow" and now >= timeout - 1:
             return dashboard_module._DashboardIdentity(
                 child.pid + 1, launch_id
             )
@@ -2191,7 +2192,7 @@ def test_dashboard_launch_outcomes(tmp_path, monkeypatch, outcome):
             launcher.start(open_browser=False)
     assert child.terminated is (outcome in {"timeout", "foreign"})
     if outcome == "timeout":
-        assert 5 <= now < 5.1
+        assert timeout <= now < timeout + 0.1
     elif outcome == "exit":
         assert now == 0
 

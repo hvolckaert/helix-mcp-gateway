@@ -52,6 +52,11 @@ competing launch that finds the same installation reports `reused: true`
 with the same worker PID and URL. Existing dashboards without a launch
 identifier can still be reused. The identifier grants no access to settings.
 
+The launcher polls for readiness for up to 15 seconds on Windows and five
+seconds on other platforms. It returns as soon as the worker responds.
+An unexpected worker exit ends the wait early. If another worker acquired
+the port, the launcher uses the remaining time to verify its identity.
+
 ## Editable settings
 
 The dashboard can:
