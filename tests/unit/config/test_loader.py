@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import get_type_hints
 
 import pytest
+from yaml import YAMLError
+from yaml.nodes import Node
 
 from helix_mcp.config import (
     ConfigEncodingError,
@@ -16,9 +19,12 @@ from helix_mcp.config import (
     SingleInstanceConfigError,
     load_single_instance_config,
 )
+from helix_mcp.config.loader import _LimitedSafeLoader
 
 PROJECT_ROOT = Path(__file__).parents[3]
 EXAMPLE_CONFIG = PROJECT_ROOT / "config" / "helix.example.yaml"
+
+NESTED_CONFIG = "base: &base first\nitems: [*base, {name: *base}]\n"
 
 MINIMAL_CONFIG = """
 schema_version: 1
@@ -115,6 +121,44 @@ def test_duplicate_keys_are_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigSyntaxError, match="duplicate YAML mapping key"):
         ConfigLoader().load_mapping(source)
+
+
+def test_compose_node_accepts_all_pyyaml_indices_and_returns_a_node() -> None:
+    hints = get_type_hints(_LimitedSafeLoader.compose_node)
+
+    assert hints["parent"] == Node | None
+    assert hints["index"] == Node | int | None
+    assert hints["return"] is Node
+
+
+def test_nested_mapping_and_sequence_at_yaml_limits(tmp_path: Path) -> None:
+    # PyYAML passes None for the root and keys, an integer for each
+    # sequence item and the corresponding key node for mapping values.
+    source = write_text(tmp_path / "nested.yaml", NESTED_CONFIG)
+
+    data = ConfigLoader(max_aliases=2, max_depth=4).load_mapping(source)
+
+    assert data == {"base": "first", "items": ["first", {"name": "first"}]}
+
+
+@pytest.mark.parametrize(
+    ("max_aliases", "max_depth", "message"),
+    [(1, 4, "alias limit exceeded"), (2, 3, "depth limit exceeded")],
+)
+def test_compose_node_restores_depth_after_limit_errors(
+    max_aliases: int, max_depth: int, message: str
+) -> None:
+    loader = _LimitedSafeLoader(
+        NESTED_CONFIG,
+        max_aliases=max_aliases,
+        max_depth=max_depth,
+    )
+    try:
+        with pytest.raises(YAMLError, match=message):
+            loader.get_single_node()
+        assert loader._current_depth == 0
+    finally:
+        loader.dispose()
 
 
 def test_alias_and_depth_limits_are_enforced(tmp_path: Path) -> None:

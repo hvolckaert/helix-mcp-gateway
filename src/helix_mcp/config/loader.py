@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 from yaml.events import AliasEvent
@@ -208,6 +208,9 @@ class _YamlConstraintError(yaml.YAMLError):
         super().__init__(safe_message)
 
 
+type _ComposeNode = Callable[[Node | None, Node | int | None], Node]
+
+
 class _LimitedSafeLoader(yaml.SafeLoader):
     def __init__(
         self,
@@ -225,8 +228,8 @@ class _LimitedSafeLoader(yaml.SafeLoader):
     def compose_node(
         self,
         parent: Node | None,
-        index: int,
-    ) -> Node | None:
+        index: Node | int | None,
+    ) -> Node:
         if self.check_event(AliasEvent):  # type: ignore[no-untyped-call, unused-ignore]
             self._alias_count += 1
             if self._alias_count > self._max_aliases:
@@ -244,7 +247,10 @@ class _LimitedSafeLoader(yaml.SafeLoader):
                     "YAML nesting depth limit exceeded",
                     event.start_mark,
                 )
-            return super().compose_node(parent, index)
+            # Older types-PyYAML stubs only allow integer indices and
+            # declare an optional result. PyYAML returns a node or raises.
+            compose = cast(_ComposeNode, super().compose_node)
+            return compose(parent, index)
         finally:
             self._current_depth -= 1
 
