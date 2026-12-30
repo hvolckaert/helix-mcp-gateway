@@ -117,7 +117,16 @@ jobs:
         run: python -m ruff check src tests hatch_build.py
 
       - name: Check static types
-        run: python -m mypy
+        run: |
+          python -m pip show mypy PyYAML types-PyYAML
+          python -m mypy
+
+      - name: Check compatibility with older PyYAML annotations
+        if: runner.os == 'Linux'
+        run: |
+          legacy="$RUNNER_TEMP/pyyaml-legacy"
+          python -m pip install --no-deps --target "$legacy" "types-PyYAML==6.0.12.20261113"
+          PYTHONPATH="$legacy" python -m mypy --no-incremental
 
       - name: Run test suite with coverage floor
         if: runner.os == 'Linux'

@@ -13,6 +13,8 @@ Semantic Versioning.
   environment launches Python through a separate process. Concurrent starts
   now share one dashboard and report its worker PID. Allow up to 15 seconds
   for a cold Windows start under load.
+- Match the PyYAML node composer signature across older and newer
+  types-PyYAML releases. Keep the existing depth and alias limits.
 
 ## 0.19.2 - 2026-11-22
 
