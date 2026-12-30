@@ -57,22 +57,19 @@ class WritePlanStatus(StrEnum):
     OUTCOME_UNKNOWN = "outcome_unknown"
 
 
-class WriteValuesRequest(FrozenModel):
+class _ValuesRequest(FrozenModel):
     """Bounded scalar values accepted by generic entry writes."""
 
-    values: dict[FieldName, JsonScalar] = Field(
-        min_length=1,
-        max_length=32,
-        repr=False,
-    )
     reason: Reason = Field(repr=False)
 
-    @field_validator("values")
+    @field_validator("values", check_fields=False)
     @classmethod
     def validate_values(
         cls,
-        values: dict[str, JsonScalar],
-    ) -> dict[str, JsonScalar]:
+        values: dict[str, JsonScalar | None],
+    ) -> dict[str, JsonScalar | None]:
+        if None in values.values() and len(values) != 1:
+            raise ValueError("clear requires one field")
         folded = [field.casefold() for field in values]
         if len(folded) != len(set(folded)):
             raise ValueError("write fields must be unique")
@@ -92,7 +89,16 @@ class WriteValuesRequest(FrozenModel):
         return values
 
 
-class UpdateValuesRequest(WriteValuesRequest):
+class WriteValuesRequest(_ValuesRequest):
+    values: dict[FieldName, JsonScalar] = Field(
+        min_length=1, max_length=32, repr=False
+    )
+
+
+class UpdateValuesRequest(_ValuesRequest):
+    values: dict[FieldName, JsonScalar | None] = Field(
+        min_length=1, max_length=32, repr=False
+    )
     entry_id: EntryId
 
     @field_validator("entry_id")
@@ -122,11 +128,22 @@ class WritePlanResult(FrozenModel):
     form: FormName
     entry_id: EntryId | None = None
     instance_id: EntryId | None = Field(default=None, repr=False)
-    current_values: dict[str, JsonScalar | None] | None = Field(
+    precondition: str | None = None
+    current_values: (
+        dict[
+            str,
+            Annotated[str, StringConstraints(strip_whitespace=False)]
+            | int
+            | float
+            | bool
+            | None,
+        ]
+        | None
+    ) = Field(
         default=None,
         repr=False,
     )
-    proposed_values: dict[str, JsonScalar] = Field(repr=False)
+    proposed_values: dict[str, JsonScalar | None] = Field(repr=False)
     reason: str = Field(repr=False)
     expires_at: datetime
     status: WritePlanStatus

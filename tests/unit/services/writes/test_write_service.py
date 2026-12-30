@@ -75,6 +75,7 @@ class FakeClient:
         form: str,
         entry_id: str,
         fields: tuple[str, ...],
+        clear: bool = False,
     ) -> ArapiPreparedUpdate:
         outcome = self._next(
             "prepare_update",
@@ -1121,3 +1122,98 @@ def test_create_without_entry_id_is_applied_but_not_verified():
     ) == result.model_copy(update={"reused_result": True})
     assert reads == []
     assert len(client.calls) == 1
+
+
+def test_clear_review_digest_and_no_replay() -> None:
+    client = FakeClient([prepared({"DatasetId": "occupied"}), None])
+    service, _ = build_service(client)
+    plan = run(
+        service.plan_update(
+            environment="dev",
+            form=FORM,
+            request=UpdateValuesRequest(
+                entry_id=ENTRY_ID,
+                values={"DatasetId": None},
+                reason="clear optional text",
+            ),
+        )
+    )
+    review = run(service.get_plan(environment="dev", plan_id=plan.plan_id))
+    assert review.proposed_values == {"DatasetId": None}
+    assert review.current_values == {"DatasetId": "occupied"}
+    assert review.precondition == PRECONDITION
+    assert review.plan_digest == plan.plan_digest
+    with pytest.raises(WritePlanMismatchError):
+        run(
+            service.apply_update(
+                environment="dev",
+                request=ApplyWriteRequest(
+                    plan_id=plan.plan_id, plan_digest="0" * 64
+                ),
+            )
+        )
+    approval = ApplyWriteRequest(
+        plan_id=plan.plan_id, plan_digest=review.plan_digest
+    )
+    for _ in range(2):
+        assert (
+            run(
+                service.apply_update(environment="dev", request=approval)
+            ).entry_id
+            == ENTRY_ID
+        )
+    assert len(client.calls) == 2
+
+
+def test_clear_is_isolated_and_update_only() -> None:
+    with pytest.raises(ValueError):
+        UpdateValuesRequest(
+            entry_id=ENTRY_ID,
+            values={"DatasetId": None, "Name": "x"},
+            reason="mixed change",
+        )
+    with pytest.raises(ValueError):
+        WriteValuesRequest.model_validate(
+            {"values": {"Name": None}, "reason": "invalid create"}
+        )
+
+
+@pytest.mark.parametrize("failure", ["transport", "different", "missing"])
+def test_unverified_clear_is_never_replayed(failure: str) -> None:
+    class UnverifiedClient(FakeClient):
+        async def verify_entry(self, *, form, entry_id, values):
+            return ArapiWriteVerification(
+                datetime.now(UTC),
+                (),
+                tuple(values) if failure == "different" else (),
+                tuple(values) if failure == "missing" else (),
+            )
+
+    key = TargetKey(instance="helix", environment="dev")
+    client = UnverifiedClient(
+        [
+            prepared({"DatasetId": "occupied"}),
+            ArapiBridgeTransportError(key, "lost response")
+            if failure == "transport"
+            else None,
+        ]
+    )
+    service, _ = build_service(client)
+    plan = run(
+        service.plan_update(
+            environment="dev",
+            form=FORM,
+            request=UpdateValuesRequest(
+                entry_id=ENTRY_ID,
+                values={"DatasetId": None},
+                reason="clear optional text",
+            ),
+        )
+    )
+    approval = ApplyWriteRequest(
+        plan_id=plan.plan_id, plan_digest=plan.plan_digest
+    )
+    for _ in range(2):
+        with pytest.raises(WriteOutcomeUnknownError):
+            run(service.apply_update(environment="dev", request=approval))
+    assert len(client.calls) == 2
