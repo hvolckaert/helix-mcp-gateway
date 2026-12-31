@@ -129,9 +129,12 @@ class _ClientTrace(ObjectSendStream[SessionMessage]):
         await self.stream.aclose()
 
 
+@pytest.mark.parametrize(
+    "description", ["updated through local E2E", None], ids=["set", "clear"]
+)
 @pytest.mark.parametrize("cancel_tool", ["apply_update_entry", "get_entry"])
 def test_client_cancels_only_selected_request(
-    tmp_path: Path, cancel_tool: str
+    tmp_path: Path, cancel_tool: str, description: str | None
 ) -> None:
     """Interrupt one of two simultaneous calls and reuse the same session."""
     jar, libraries = build_test_runtime(tmp_path)
@@ -162,7 +165,9 @@ def test_client_cancels_only_selected_request(
                 trace = _ClientTrace(writer)
                 async with ClientSession(reader, trace) as session:
                     await session.initialize()
-                    await _cancel_from_client(session, tmp_path, cancel_tool)
+                    await _cancel_from_client(
+                        session, tmp_path, cancel_tool, description
+                    )
                 assert len(trace.requests["apply_update_entry"]) == 1
                 assert trace.cancellations == [trace.requests[cancel_tool][0]]
             await _wait_until_port_closed(port)
@@ -180,7 +185,10 @@ def test_client_cancels_only_selected_request(
 
 
 async def _cancel_from_client(
-    session: ClientSession, root: Path, cancel_tool: str
+    session: ClientSession,
+    root: Path,
+    cancel_tool: str,
+    description: str | None,
 ) -> None:
     cancel_update = cancel_tool == "apply_update_entry"
 
@@ -189,10 +197,12 @@ async def _cancel_from_client(
             while not (root / f"{operation}.waiting").exists():
                 await asyncio.sleep(0.01)
 
-    values = {"Description": "updated through local E2E"}
+    values = {"Description": description}
     plan = await _plan_update(
         session, values=values, reason="exercise client cancellation"
     )
+    assert plan["current_values"] == {"Description": "initial description"}
+    assert plan["proposed_values"] == values
 
     async def inspect() -> dict[str, Any]:
         result = await session.call_tool(
@@ -253,7 +263,9 @@ async def _cancel_from_client(
         assert (await inspect())["status"] == "outcome_unknown"
     else:
         assert not update.result().is_error
-        assert update.result().structured_content["status"] == "applied"
+        receipt = update.result().structured_content
+        assert receipt["status"] == "applied"
+        assert receipt["verification"]["status"] == "matched"
         assert (await inspect())["status"] == "applied"
 
 
