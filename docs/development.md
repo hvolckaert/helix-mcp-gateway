@@ -49,9 +49,9 @@ HELIX_LOCAL_E2E_TESTS=1 \
 tests/e2e/test_stdio_local.py
 ```
 
-It covers all 25 tools, policies, planning, create/update application,
-idempotency, cancellation, optimistic conflicts, audit, and encrypted plan
-recovery across process restarts.
+It covers the tool catalog, policies, planning, create/update application,
+idempotency, [client cancellation](stdio-e2e.md#client-cancellation-during-an-update),
+optimistic conflicts, audit, and encrypted plan recovery across process restarts.
 
 The integration suite also builds two wheels and two source distributions from
 equivalent trees with different source modes. Each artifact pair must match
