@@ -340,6 +340,12 @@ Requires `environment`, `form`, `entry_id`, `values`, and `reason`. It reads
 the current values and `Modified Date`, then stores digest-bound timestamp and
 exact requested-field value preconditions without changing the entry.
 
+For [Native Clear](form-writes.md#clear-one-optional-character-field), pass
+one optional CHAR field with JSON `null`, for example
+`"values": {"Description": null}`. Review the original text, proposed NULL,
+`precondition`, reason, expiry and digest before approval. Creates and updates
+that combine a clear with other changes reject `null`.
+
 ### `apply_update_entry`
 
 Requires `environment`, `plan_id`, and `plan_digest`. It updates the entry only
@@ -361,11 +367,15 @@ including current and proposed values when the pending operation needs them.
 Requires `environment` and `plan_id`. It invalidates a pending plan without
 writing to Helix.
 
-Apply tools must never be called in the same turn as plan creation. Any
-transport or protocol uncertainty in the write request permanently changes the plan to
-`outcome_unknown`; writes are never retried automatically.
-Verification read failures after confirmed writes instead return
-`verification.status: unavailable` with `status: applied`.
+Wait for explicit approval in a later turn before applying a plan.
+If the write response is lost, the gateway records `outcome_unknown`.
+A confirmed scalar write can return `applied` with verification unavailable.
+Native Clear requires the verification read to match the explicit NULL.
+
+To interrupt a running call, cancel the selected request from the MCP client.
+Check [cancellation during apply](form-writes.md#cancellation-during-apply)
+and read the stored state before taking further action. Never retry a write
+with an unknown outcome.
 
 ## Audit and errors
 

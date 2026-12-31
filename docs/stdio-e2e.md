@@ -30,8 +30,9 @@ clean process shutdown.
 
 ## Client cancellation during an update
 
-Run both cancellation cases locally with the same prerequisites as the full
-stdio suite. The CI and release jobs already run these cases.
+Run the four cases locally with the same prerequisites as the full stdio
+suite. Each cancellation target is tested with a text update and a Native
+Clear. The CI and release jobs already run these cases.
 
 ```sh
 HELIX_LOCAL_E2E_TESTS=1 python -m pytest -q -m local_e2e \

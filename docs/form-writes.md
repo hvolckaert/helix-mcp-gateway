@@ -204,9 +204,12 @@ all clients. No multi-entry transaction or batch guarantee is provided.
 
 ## Verification
 
-After AR API confirms a create/update, the gateway reads only the written
-fields and compares them with the typed values sent to the server. The apply
-result remains `status: applied` and adds a separate `verification` object:
+After AR API confirms a create or update with a usable entry ID, the gateway
+reads the written fields and compares them with the typed values it sent.
+For ordinary scalar writes, the result stays `applied` even if verification
+is unavailable. [Native Clear](#clear-one-optional-character-field) requires
+a verified match. A failed or inconclusive read-back of a clear leaves the
+plan in `outcome_unknown`. The verification object uses the following states.
 
 | Verification status | Meaning |
 | --- | --- |
@@ -271,9 +274,12 @@ change.
 
 ### Cancellation during apply
 
-A cancelled caller receives cancellation after the gateway finishes the local
-plan transition. The gateway never resends a write on cancellation. Check
-`get_write_plan` in the same environment before deciding how to proceed.
+Cancel the selected call from the [MCP client](stdio-e2e.md#client-cancellation-during-an-update).
+The gateway settles the plan before propagating cancellation from the write
+service. The client can observe cancellation earlier. Check `get_write_plan`
+in the same environment and allow a bounded wait if it still shows `applying`.
+Cancellation cannot undo a change already sent to Helix. The gateway never
+resends the write.
 
 | Cancellation point | Stored state | What to do |
 | --- | --- | --- |
@@ -339,10 +345,12 @@ leave the outcome unknown even if the change took effect.
 
 ### Connector update
 
-Install the local wheel in an isolated virtual environment (force reinstall for the
-same version). Rebuild the bridge with the matching installed SDK using
+Use the [managed upgrade](installation.md#upgrades) to install the wheel and
+rebuild the bridge together. For a manual upgrade, stage the new wheel in a
+separate environment and rebuild with the matching installed SDK using
 `helix-mcp-build-bridge --arapi-lib-dir <lib> --output <staged-jar>`.
-Deploy both together during an authorized maintenance window, reload the
-bridge and MCP server and refresh the client's tool discovery. Verify that
-the update values schema includes null and create excludes it. An old bridge
-cannot acknowledge clear preparation. No additional policy switch is needed.
+Finish in-flight operations before switching versions. Restart the bridge
+and MCP server, then refresh each client's tool discovery. Check that the
+update values schema permits `null` and the create schema excludes it. An
+older bridge cannot acknowledge clear preparation. Existing field policies
+still apply.
