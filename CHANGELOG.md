@@ -3,6 +3,31 @@
 All notable changes to this project are documented here. The project follows
 Semantic Versioning.
 
+## Unreleased
+
+## 0.20.0 - 2026-12-31
+
+- Add [Native Clear](docs/form-writes.md#clear-one-optional-character-field).
+  Use JSON `null` to clear one optional CHAR field in an approved update.
+  Update the Python gateway and Java bridge together, then refresh MCP tool
+  discovery. Create requests and mixed-field clears reject `null`.
+- Settle cancelled write plans in memory and SQLite before returning
+  cancellation. Preserve confirmed IDs, mark interrupted verification as
+  unavailable and block repeat sends when the remote outcome is unknown.
+  [Cancellation during apply](docs/form-writes.md#cancellation-during-apply)
+- Require positive read-back for explicit CHAR clears. Cancelling verification
+  leaves the outcome unknown. A failed comparison now reports an unverified
+  NULL. Check the stored value before considering a new plan.
+- Document and test [client cancellation over stdio](docs/stdio-e2e.md#client-cancellation-during-an-update).
+  The tests cover concurrent reads, updates and explicit clears, and verify
+  that the same MCP session remains usable.
+- Report the first detached dashboard start correctly when a Windows virtual
+  environment launches Python through a separate process. Concurrent starts
+  now share one dashboard and report its worker PID. Allow up to 15 seconds
+  for a cold Windows start under load.
+- Match the PyYAML node composer signature across older and newer
+  types-PyYAML releases. Keep the existing depth and alias limits.
+
 ## 0.19.2 - 2026-11-22
 
 - Discover AR API JARs in Developer Studio and the optional CMDB SDK in the

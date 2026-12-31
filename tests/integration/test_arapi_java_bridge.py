@@ -275,6 +275,54 @@ def test_real_client_and_managed_java_bridge_contract(
                 )
             assert conflict.value.status_code == 409
 
+            for denied in ("Request ID", "Enabled"):
+                with pytest.raises(ArapiBridgeProtocolError):
+                    await client.prepare_update(
+                        form=FORM,
+                        entry_id=ENTRY_ID,
+                        fields=(denied,),
+                        clear=True,
+                    )
+            snapshot = await client.prepare_update(
+                form=FORM,
+                entry_id=ENTRY_ID,
+                fields=("Description",),
+                clear=True,
+            )
+            before_clear = await client.verify_entry(
+                form=FORM, entry_id=ENTRY_ID, values={"Description": None}
+            )
+            assert before_clear.differing_fields == ("Description",)
+            for expected, token in (
+                ("0" * 64, snapshot.precondition),
+                (snapshot.values_fingerprint, prepared.precondition),
+            ):
+                with pytest.raises(ArapiBridgeConflictError):
+                    await client.update_entry(
+                        form=FORM,
+                        entry_id=ENTRY_ID,
+                        values={"Description": None},
+                        values_fingerprint=expected,
+                        precondition=token,
+                    )
+            await client.update_entry(
+                form=FORM,
+                entry_id=ENTRY_ID,
+                values={"Description": None},
+                values_fingerprint=snapshot.values_fingerprint,
+                precondition=snapshot.precondition,
+            )
+            verified = await client.get_entry(
+                form=FORM,
+                entry_id=ENTRY_ID,
+                fields=("Description", "Request ID", "Enabled"),
+            )
+            assert verified.entry.values == {
+                "Description": None,
+                "Request ID": ENTRY_ID,
+                "Enabled": 1,
+            }
+
             with pytest.raises(ArapiBridgeProtocolError) as invalid:
                 await client.get_entry(
                     form=FORM,

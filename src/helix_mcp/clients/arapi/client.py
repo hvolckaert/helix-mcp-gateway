@@ -297,17 +297,23 @@ class ArapiBridgeClient:
         form: str,
         entry_id: str,
         fields: tuple[str, ...],
+        clear: bool = False,
     ) -> ArapiPreparedUpdate:
         """Read current values with a server-side concurrency token."""
 
         payload, status_code = await self._post(
             "/v1/entries/prepare-update",
             {
+                **({"clear": "1"} if clear else {}),
                 "form": form,
                 "entry_id": entry_id,
                 "fields": ",".join(fields),
             },
         )
+        if clear and (
+            not isinstance(payload, dict) or payload.get("clear") is not True
+        ):
+            raise _protocol_error(self._target, status_code)
         return _parse_prepared_update(
             self._target,
             payload,
@@ -389,7 +395,7 @@ class ArapiBridgeClient:
         *,
         form: str,
         entry_id: str,
-        values: Mapping[str, ArapiScalar],
+        values: Mapping[str, ArapiScalar | None],
         precondition: str,
         values_fingerprint: str,
     ) -> None:
@@ -401,7 +407,7 @@ class ArapiBridgeClient:
             "precondition": precondition,
             "values_fingerprint": values_fingerprint,
         }
-        data.update(_encode_write_values(values))
+        data.update(_encode_update_values(values))
         payload, status_code = await self._post(
             "/v1/entries/update-checked",
             data,
@@ -419,11 +425,11 @@ class ArapiBridgeClient:
         *,
         form: str,
         entry_id: str,
-        values: Mapping[str, ArapiScalar],
+        values: Mapping[str, ArapiScalar | None],
     ) -> ArapiWriteVerification:
         """Read only the written fields and return a value-free comparison."""
         data = {"form": form, "entry_id": entry_id}
-        data.update(_encode_write_values(values))
+        data.update(_encode_update_values(values))
         payload, status = await self._post("/v1/entries/verify", data)
         return _parse_verification(
             self._target,
@@ -1206,6 +1212,21 @@ def _parse_create_result(
     if entry_id is not None and safe_id is None:
         raise _protocol_error(target, status_code)
     return safe_id
+
+
+def _encode_update_values(
+    values: Mapping[str, ArapiScalar | None],
+) -> dict[str, str]:
+    if None in values.values():
+        if len(values) != 1:
+            raise ValueError("clear requires one field")
+        data = _encode_write_values({next(iter(values)): ""})
+        del data["value_0"]
+        data["value_type_0"] = "clear_char"
+        return data
+    return _encode_write_values(
+        {k: v for k, v in values.items() if v is not None}
+    )
 
 
 def _encode_write_values(

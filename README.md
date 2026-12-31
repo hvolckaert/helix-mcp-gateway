@@ -137,8 +137,13 @@ See the [Dashboard guide](docs/dashboard.md) for all settings and the
   account.
 - Write plans bind the environment, form, values, reason, and precondition to
   a digest that must be supplied during the later apply call.
-- Interrupted writes become `outcome_unknown` and are never retried
-  automatically.
+- [Native Clear](docs/form-writes.md#clear-one-optional-character-field)
+  accepts JSON `null` for one optional CHAR field in an approved update.
+  The gateway verifies the stored NULL before reporting success.
+- Cancelling a request can leave a write in effect. Check the
+  [plan state](docs/form-writes.md#cancellation-during-apply) and reconcile
+  uncertain outcomes with an authorized read. The gateway never resends
+  an interrupted write automatically.
 - Optional persistent plans are encrypted with AES-256-GCM using a separate
   local key.
 - Logs and audit records use closed schemas and omit tool arguments, SQL,

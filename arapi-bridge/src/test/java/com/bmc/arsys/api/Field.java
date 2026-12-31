@@ -8,7 +8,7 @@ public final class Field {
     private Value defaultValue;
 
     public int getFieldType() { return 1; }
-    public int getFieldOption() { return 2; }
+    public int getFieldOption() { return fieldId == 1 ? 1 : 2; }
     public int getCreateMode() { return 1; }
     public int getSetFieldOptions() { return 0; }
     public int getAuditOption() { return 0; }

@@ -51,6 +51,7 @@ _OPERATION_EVENTS = frozenset(
         "metrics_file_unavailable",
         "operation_file_unavailable",
         "server_startup_failed",
+        "write_plan_finalization_failed",
     }
 )
 

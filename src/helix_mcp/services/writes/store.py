@@ -38,7 +38,7 @@ class StoredWritePlan:
     form: str
     entry_id: str | None
     current_values: dict[str, JsonScalar | None] | None = field(repr=False)
-    proposed_values: dict[str, JsonScalar] = field(repr=False)
+    proposed_values: dict[str, JsonScalar | None] = field(repr=False)
     reason: str = field(repr=False)
     precondition: str | None = field(repr=False)
     expires_at: float
@@ -79,7 +79,7 @@ class WritePlanStore:
         form: str,
         entry_id: str | None,
         current_values: dict[str, JsonScalar | None] | None,
-        proposed_values: dict[str, JsonScalar],
+        proposed_values: dict[str, JsonScalar | None],
         reason: str,
         precondition: str | None,
         values_fingerprint: str | None = None,
@@ -186,6 +186,8 @@ class WritePlanStore:
     async def fail(self, plan_id: str, *, outcome_unknown: bool) -> None:
         async with self._lock:
             plan = self._required(plan_id)
+            if plan.status is not WritePlanStatus.APPLYING:
+                return
             plan.status = (
                 WritePlanStatus.OUTCOME_UNKNOWN
                 if outcome_unknown
@@ -263,6 +265,7 @@ def _public(plan: StoredWritePlan) -> WritePlanResult:
         form=plan.form,
         entry_id=plan.result.entry_id if plan.result else plan.entry_id,
         instance_id=plan.result.instance_id if plan.result else None,
+        precondition=plan.precondition,
         current_values=(
             None if plan.current_values is None else dict(plan.current_values)
         ),
@@ -289,7 +292,7 @@ def _digest(
     form: str,
     entry_id: str | None,
     current_values: dict[str, JsonScalar | None] | None,
-    proposed_values: dict[str, JsonScalar],
+    proposed_values: dict[str, JsonScalar | None],
     reason: str,
     precondition: str | None,
     values_fingerprint: str | None = None,

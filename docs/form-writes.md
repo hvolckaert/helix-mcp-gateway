@@ -204,9 +204,12 @@ all clients. No multi-entry transaction or batch guarantee is provided.
 
 ## Verification
 
-After AR API confirms a create/update, the gateway reads only the written
-fields and compares them with the typed values sent to the server. The apply
-result remains `status: applied` and adds a separate `verification` object:
+After AR API confirms a create or update with a usable entry ID, the gateway
+reads the written fields and compares them with the typed values it sent.
+For ordinary scalar writes, the result stays `applied` even if verification
+is unavailable. [Native Clear](#clear-one-optional-character-field) requires
+a verified match. A failed or inconclusive read-back of a clear leaves the
+plan in `outcome_unknown`. The verification object uses the following states.
 
 | Verification status | Meaning |
 | --- | --- |
@@ -225,7 +228,7 @@ establish causation or trigger
 automatic correction/rollback. Asynchronous workflow or later writes may
 change the record after this observation.
 
-Read failures, unsupported values, and creates without an addressable entry
+For ordinary scalar writes, read failures, unsupported values, and creates without an addressable entry
 ID explicitly leave verification unavailable. They do not turn a confirmed
 write into a failed write or cause it to be replayed. Repeating an applied plan
 returns its stored comparison and original observation time, not a new read.
@@ -246,7 +249,7 @@ Update plans created before value fingerprints were introduced must be created
 and approved again. Python and Java must be upgraded together: checked updates
 use `/v1/entries/update-checked`, with no fallback to the old route. Old stored
 applied results remain reusable but have `verification: null`; they are not
-retroactively marked verified. Configuration and the MCP tool inputs do not
+retroactively marked verified. Existing scalar inputs and policy configuration do not
 change.
 
 ## Persistence and failure semantics
@@ -260,13 +263,38 @@ change.
   optimistic timestamp and value preconditions.
 - A successful repeated apply returns the stored result without sending a
   second request.
-- A process interruption, timeout, transport error, or invalid response during
-  apply changes the plan to `outcome_unknown`; it can never be retried.
+- A lost write response leaves the plan in `outcome_unknown` and blocks
+  reapplication. After abrupt process termination, SQLite startup recovery
+  (`recover_interrupted=True`) marks remaining `applying` plans this way.
 - Terminal plans discard payloads, value fingerprints and reasons. Required
   terminal metadata remains encrypted for status and idempotency.
 - The bridge accepts at most 32 supported scalar fields per write.
 - Apply calls are rate-limited per target, share one budget across local
   managed MCP processes, and are never retried automatically.
+
+### Cancellation during apply
+
+Cancel the selected call from the [MCP client](stdio-e2e.md#client-cancellation-during-an-update).
+The gateway settles the plan before propagating cancellation from the write
+service. The client can observe cancellation earlier. Check `get_write_plan`
+in the same environment and allow a bounded wait if it still shows `applying`.
+Cancellation cannot undo a change already sent to Helix. The gateway never
+resends the write.
+
+| Cancellation point | Stored state | What to do |
+| --- | --- | --- |
+| Before acquiring the plan | Unchanged | Another caller may own it. |
+| During quota checks or CMDB endpoint reads | `failed` | No write was attempted. A new plan requires fresh approval. |
+| Waiting for the write response | `outcome_unknown` | Reconcile with an authorized read before considering a new write. |
+| Resolving a confirmed CMDB creation | `applied` | Use the reserved instance ID. The AR entry ID remains unavailable. |
+| Reading back an explicit NULL update | `outcome_unknown` | Reconcile the field. A clear requires positive verification. |
+| Reading back another confirmed write | `applied` | The receipt keeps known IDs and marks verification unavailable. |
+| Saving the completed receipt | `applied` | The stored comparison is preserved. |
+
+Repeating an approved apply for an `applied` plan returns its stored receipt
+without contacting Helix. If local storage fails during cancellation, the
+gateway records `write_plan_finalization_failed`. The plan may still show
+`applying`. Check storage and reconcile the remote outcome before proceeding.
 
 `get_write_plan` inspects a plan and `cancel_write_plan` invalidates a pending
 plan. Neither modifies Helix.
@@ -274,3 +302,55 @@ plan. Neither modifies Helix.
 Automated write tests use an in-memory AR API double. Any real write requires a
 designated non-production test record, an approved policy, and explicit human
 approval. Public documentation and evidence must contain fictional values only.
+
+## Clear one optional character field
+
+Use a JSON null as the only proposed value in `plan_update_entry`. For example,
+the following input targets a fictional fixture.
+
+```json
+{
+  "environment": "dev",
+  "form": "Sample:Form",
+  "entry_id": "000000000000001",
+  "values": {"Description": null},
+  "reason": "Remove obsolete sample description"
+}
+```
+
+1. Resolve exactly one existing entry ID. Use the existing update policy and
+   sensitive-field restrictions. The bridge checks optional CHAR metadata at
+   planning and apply. The previous value must be a readable string within
+   the bridge write limit. Create and mixed-field clears are rejected.
+2. Call `get_write_plan` with the environment and plan ID. Check the target,
+   form, ID, exact current string, Modified Date token (`precondition`),
+   proposed null, reason, expiry and digest against the intended change.
+   Cancel if anything differs. Both `""` and `"NULL"` remain string proposals
+   with distinct digests. Obtain explicit human approval for this exact plan.
+   The gateway checks ID and digest. Human consent is enforced by the caller.
+3. Call `apply_update_entry` with environment, plan ID and approved digest.
+   Under the bridge entry lock, the value fingerprint and timestamp must match.
+   The patch contains only the selected field with AR DataType.NULL. A fresh
+   getEntry must return an explicit NULL Value with null payload. Missing
+   fields, strings and unverified responses force outcome_unknown. This stricter rule applies only to explicit clears.
+4. Independently read the same ID with `get_entry` and compare the selected
+   business fields with the baseline, allowing audit changes. Stop on drift
+   or unknown outcome. Reconcile manually before considering any new plan.
+   A successful replay only returns stored status. Never retry an unknown write.
+
+The lock is local to one bridge. External writers and server workflow remain
+subject to AR timestamp precision and native concurrency checks. This is not
+an atomic server-side compare-and-swap. A server that omits NULL fields will
+leave the outcome unknown even if the change took effect.
+
+### Connector update
+
+Use the [managed upgrade](installation.md#upgrades) to install the wheel and
+rebuild the bridge together. For a manual upgrade, stage the new wheel in a
+separate environment and rebuild with the matching installed SDK using
+`helix-mcp-build-bridge --arapi-lib-dir <lib> --output <staged-jar>`.
+Finish in-flight operations before switching versions. Restart the bridge
+and MCP server, then refresh each client's tool discovery. Check that the
+update values schema permits `null` and the create schema excludes it. An
+older bridge cannot acknowledge clear preparation. Existing field policies
+still apply.

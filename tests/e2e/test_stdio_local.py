@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
+from anyio.abc import ObjectSendStream
+from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
+from mcp.shared.message import SessionMessage
 
 from tests.support.java_bridge import available_port, build_test_runtime
 
@@ -99,6 +101,172 @@ def test_reproducible_stdio_read_write_flow(tmp_path: Path) -> None:
                 bridge_port=bridge_port,
             )
         )
+
+
+class _ClientTrace(ObjectSendStream[SessionMessage]):
+    """Forward stdio traffic unchanged and retain only correlation IDs."""
+
+    def __init__(self, stream: ObjectSendStream[SessionMessage]) -> None:
+        self.stream = stream
+        self.requests: dict[str, list[str | int]] = {}
+        self.cancellations: list[str | int] = []
+
+    async def send(self, item: SessionMessage) -> None:
+        await self.stream.send(item)
+        message = item.message
+        if isinstance(message, types.JSONRPCRequest):
+            if message.method == "tools/call" and message.params:
+                name = message.params["name"]
+                self.requests.setdefault(name, []).append(message.id)
+        elif (
+            isinstance(message, types.JSONRPCNotification)
+            and message.method == "notifications/cancelled"
+        ):
+            assert message.params
+            self.cancellations.append(message.params["requestId"])
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
+@pytest.mark.parametrize(
+    "description", ["updated through local E2E", None], ids=["set", "clear"]
+)
+@pytest.mark.parametrize("cancel_tool", ["apply_update_entry", "get_entry"])
+def test_client_cancels_only_selected_request(
+    tmp_path: Path, cancel_tool: str, description: str | None
+) -> None:
+    """Interrupt one of two simultaneous calls and reuse the same session."""
+    jar, libraries = build_test_runtime(tmp_path)
+    port = available_port()
+    config = tmp_path / "helix.yaml"
+    dotenv = tmp_path / ".env"
+    audit = tmp_path / "audit.jsonl"
+    _write_config(config, port, request_timeout=30)
+    _write_dotenv(
+        dotenv,
+        config_path=config,
+        bridge_jar=jar,
+        library_dir=libraries,
+        audit_path=audit,
+        write_plan_db=tmp_path / "write-plans.sqlite3",
+        write_plan_key=_write_plan_key(tmp_path),
+    )
+    params = _stdio_parameters(dotenv, port)
+    assert params.env is not None
+    params.env["HELIX_ARAPI_TEST_BARRIERS"] = str(tmp_path)
+
+    async def scenario() -> None:
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log:
+            async with (
+                asyncio.timeout(45),
+                stdio_client(params, errlog=log) as (reader, writer),
+            ):
+                trace = _ClientTrace(writer)
+                async with ClientSession(reader, trace) as session:
+                    await session.initialize()
+                    await _cancel_from_client(
+                        session, tmp_path, cancel_tool, description
+                    )
+                assert len(trace.requests["apply_update_entry"]) == 1
+                assert trace.cancellations == [trace.requests[cancel_tool][0]]
+            await _wait_until_port_closed(port)
+            log.seek(0)
+            _assert_no_business_data(log.read())
+
+    asyncio.run(scenario())
+    assert (tmp_path / "updates").read_text() == "1"
+    text = audit.read_text(encoding="utf-8")
+    _assert_no_business_data(text)
+    events = [json.loads(line) for line in text.splitlines()]
+    assert [e["tool"] for e in events if e["outcome"] == "cancelled"] == [
+        cancel_tool
+    ]
+
+
+async def _cancel_from_client(
+    session: ClientSession,
+    root: Path,
+    cancel_tool: str,
+    description: str | None,
+) -> None:
+    cancel_update = cancel_tool == "apply_update_entry"
+
+    async def wait_for_response(operation: str) -> None:
+        async with asyncio.timeout(10):
+            while not (root / f"{operation}.waiting").exists():
+                await asyncio.sleep(0.01)
+
+    values = {"Description": description}
+    plan = await _plan_update(
+        session, values=values, reason="exercise client cancellation"
+    )
+    assert plan["current_values"] == {"Description": "initial description"}
+    assert plan["proposed_values"] == values
+
+    async def inspect() -> dict[str, Any]:
+        result = await session.call_tool(
+            "get_write_plan",
+            {"environment": "dev", "plan_id": plan["plan_id"]},
+        )
+        assert not result.is_error
+        saved = result.structured_content
+        assert saved["plan_id"] == plan["plan_id"]
+        assert saved["plan_digest"] == plan["plan_digest"]
+        return saved
+
+    update_hold = root / "update.hold"
+    read_hold = root / "read.hold"
+    update_hold.touch()
+    async with asyncio.TaskGroup() as tasks:
+        try:
+            update = tasks.create_task(_apply_update(session, plan))
+            await wait_for_response("update")
+            assert (await inspect())["status"] == "applying"
+            # Arm the read only after the update's own preflight reads.
+            read_hold.touch()
+            read = tasks.create_task(_get_entry(session, ENTRY_ID))
+            await wait_for_response("read")
+            target, sibling = (
+                (update, read) if cancel_update else (read, update)
+            )
+            target.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await target
+            assert target.cancelled()
+
+            # The SDK can return to the client before G1 finishes saving.
+            if cancel_update:
+                async with asyncio.timeout(10):
+                    while (saved := await inspect())["status"] == "applying":
+                        await asyncio.sleep(0.01)
+                assert saved["status"] == "outcome_unknown"
+                assert (
+                    not saved["proposed_values"]
+                    and not saved["current_values"]
+                )
+                assert (
+                    not saved["reason"] and saved.get("precondition") is None
+                )
+            else:
+                assert (await inspect())["status"] == "applying"
+            assert not sibling.done()
+        finally:
+            read_hold.unlink(missing_ok=True)
+            update_hold.unlink(missing_ok=True)
+
+    # The double stored the update before withholding the response.
+    observed = await _get_entry(session, ENTRY_ID)
+    assert observed["Description"] == values["Description"]
+    if cancel_update:
+        assert read.result() == observed
+        assert (await inspect())["status"] == "outcome_unknown"
+    else:
+        assert not update.result().is_error
+        receipt = update.result().structured_content
+        assert receipt["status"] == "applied"
+        assert receipt["verification"]["status"] == "matched"
+        assert (await inspect())["status"] == "applied"
 
 
 def test_write_plan_survives_complete_stdio_restart(tmp_path: Path) -> None:
@@ -768,6 +936,30 @@ async def _assert_two_phase_writes(session: ClientSession) -> None:
         "updated through local E2E"
     )
 
+    before = await _get_entry(session, ENTRY_ID)
+    clear = await _plan_update(
+        session,
+        values={"Description": None},
+        reason="clear optional sample text",
+    )
+    review = await session.call_tool(
+        "get_write_plan", {"environment": "dev", "plan_id": clear["plan_id"]}
+    )
+    assert review.structured_content == {
+        **clear,
+        "provenance": review.structured_content["provenance"],
+    }
+    assert clear["current_values"] == {"Description": before["Description"]}
+    assert clear["proposed_values"] == {"Description": None}
+    assert clear["precondition"].isdigit()
+    cleared = await _apply_update(session, clear)
+    assert cleared.is_error is False
+    assert cleared.structured_content["verification"]["status"] == "matched"
+    assert await _get_entry(session, ENTRY_ID) == {
+        **before,
+        "Description": None,
+    }
+
     first = await _plan_update(
         session,
         values={"Name": "first-concurrent-update"},
@@ -945,7 +1137,9 @@ def _assert_no_business_data(text: str) -> None:
     assert all(value not in text for value in forbidden)
 
 
-def _write_config(path: Path, bridge_port: int) -> None:
+def _write_config(
+    path: Path, bridge_port: int, *, request_timeout: int = 5
+) -> None:
     path.write_text(
         f"""schema_version: 2
 
@@ -1023,7 +1217,7 @@ policy_by_environment:
 
 arapi:
   bridge_base_url: http://127.0.0.1:{bridge_port}
-  request_timeout_seconds: 5
+  request_timeout_seconds: {request_timeout}
   pool_size: 2
 
 """,

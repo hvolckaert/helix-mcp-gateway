@@ -324,3 +324,28 @@ def test_key_with_broad_permissions_is_rejected(tmp_path: Path) -> None:
             ttl_seconds=60,
             max_pending=10,
         )
+
+
+def test_clear_digest_and_encrypted_reload(tmp_path: Path) -> None:
+    store = build_store(tmp_path)
+    digests = set()
+    for value in (None, "", "NULL"):
+        plan = run(
+            store.create(
+                operation=WriteOperation.UPDATE,
+                target=TARGET,
+                form=FORM,
+                entry_id="000001",
+                current_values={"Name": BUSINESS_VALUE},
+                proposed_values={"Name": value},
+                reason="test optional field",
+                values_fingerprint="a" * 64,
+                precondition="100",
+            )
+        )
+        digests.add(plan.plan_digest)
+        assert (
+            run(build_store(tmp_path).get(plan_id=plan.plan_id, target=TARGET))
+            == plan
+        )
+    assert len(digests) == 3

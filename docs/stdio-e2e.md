@@ -21,12 +21,53 @@ HELIX_LOCAL_E2E_TESTS=1 \
 python -m pytest -q -s -m local_e2e tests/e2e/test_stdio_local.py
 ```
 
-The test covers the exact 22-tool catalog, explicit targeting, bridge health,
+The suite checks the full tool catalog, explicit targeting, bridge health,
 form metadata, ENUM selection labels, bounded CHAR menu expansion, queries,
 direct reads, policy errors, SQL planning/execution,
 create/update plan application, cancellation, idempotency, persistence across
 restart, optimistic conflicts, PROD write rejection, closed-schema audit, and
 clean process shutdown.
+
+## Client cancellation during an update
+
+Run the four cases locally with the same prerequisites as the full stdio
+suite. Each cancellation target is tested with a text update and a Native
+Clear. The CI and release jobs already run these cases.
+
+```sh
+HELIX_LOCAL_E2E_TESTS=1 python -m pytest -q -m local_e2e \
+  tests/e2e/test_stdio_local.py::test_client_cancels_only_selected_request
+```
+
+1. Keep one MCP `ClientSession` open. Start exactly one update in a client
+   task. The local AR API double stores the change and holds its response.
+   Check that the plan is `applying`. Start an independent read in the same
+   session and wait for the double to signal that both calls are in flight.
+2. Cancel only the client task awaiting the selected `session.call_tool(...)`
+   and await its `CancelledError`. The SDK sends `notifications/cancelled`.
+   Match its `requestId` to the JSON-RPC ID of that call. The plan ID and the
+   request ID serve different purposes. Keep the server task, session and
+   transport running. Directly cancelling the server handler can terminate
+   the whole stdio session. `cancel_write_plan` applies only to pending plans.
+3. If the update was cancelled, poll `get_write_plan` with a deadline while
+   the status is `applying`. Client cancellation can finish before the
+   Gateway saves its decision. Expect `outcome_unknown` while the response
+   is withheld. Release the read and check that it succeeds.
+4. In the control case, cancel the read. The update stays `applying` until
+   the double releases its response, then finishes as `applied`.
+5. In both cases, use the same session for another read and a final plan
+   lookup. Verify one update at the double, one matching cancellation on
+   the wire and one cancelled tool in the audit log. The fictional record
+   contains the new value even when the update response was lost.
+
+The barriers exist only in the Java test double. A manual acceptance run
+with a separately approved real write must use a passive signal after the
+request body has been sent and before the reply is read. Signal the client
+controller and let it cancel its pending call. If the reply wins the race,
+record the actual result and mark the cancellation timing as unverified.
+Never resubmit the write to force a particular result. Reconcile with an
+authorized independent read and follow the
+[write cancellation rules](form-writes.md#cancellation-during-apply).
 
 ## Opt-in live E2E
 

@@ -1,10 +1,16 @@
 package com.bmc.arsys.api;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 public class ARServerUser {
     private static final String SAMPLE_FORM = "Sample:Form";
@@ -269,6 +275,7 @@ public class ARServerUser {
             if (stored == null) {
                 throw new ARException(List.of(new StatusInfo(302)));
             }
+            pauseSampleResponse("read");
             return stored;
         }
         return entry;
@@ -343,6 +350,7 @@ public class ARServerUser {
                 Constants.AR_CORE_MODIFIED_DATE,
                 new Value(new Timestamp(modifiedDate))
             );
+            pauseSampleResponse("update");
         }
     }
 
@@ -400,6 +408,41 @@ public class ARServerUser {
 
     public String getLastQualification() {
         return lastQualification;
+    }
+
+    // Only the local stdio test sets this directory. Hold the response until
+    // the client has cancelled the matching request, without a timing race.
+    private static void pauseSampleResponse(String operation) {
+        String directory = System.getenv("HELIX_ARAPI_TEST_BARRIERS");
+        if (directory == null) {
+            return;
+        }
+        Path root = Path.of(directory);
+        Path hold = root.resolve(operation + ".hold");
+        try {
+            if (operation.equals("update")) {
+                Files.writeString(
+                    root.resolve("updates"), "1",
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND
+                );
+            }
+            if (!Files.exists(hold)) {
+                return;
+            }
+            Files.createFile(root.resolve(operation + ".waiting"));
+            long start = System.nanoTime();
+            while (Files.exists(hold)) {
+                if (System.nanoTime() - start > TimeUnit.SECONDS.toNanos(20)) {
+                    throw new IllegalStateException("Test response timed out");
+                }
+                Thread.sleep(10);
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(error);
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
     }
 
     private static boolean sampleDataEnabled() {

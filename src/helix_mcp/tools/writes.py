@@ -84,7 +84,7 @@ class FormWriteToolAdapter:
         environment: Environment,
         form: str,
         entry_id: str,
-        values: dict[str, JsonScalar],
+        values: dict[str, JsonScalar | None],
         reason: str,
     ) -> WritePlanResult:
         try:

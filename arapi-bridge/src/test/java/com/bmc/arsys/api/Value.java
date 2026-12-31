@@ -4,6 +4,8 @@ public final class Value {
     private final Object value;
     private final DataType datatype;
 
+    public Value() { this(null, DataType.NULL); }
+
     public Value(Object value) {
         this.value = value;
         this.datatype = value instanceof String ? DataType.CHAR
