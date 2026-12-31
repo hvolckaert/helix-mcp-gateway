@@ -728,6 +728,14 @@ def test_tools_publish_structured_schemas_annotations_and_safe_outputs(
             }
 
             plan_tool = by_name["plan_create_entry"]
+            for tool, nullable in (
+                (update_plan_tool, True),
+                (plan_tool, False),
+            ):
+                scalar = tool.input_schema["properties"]["values"][
+                    "additionalProperties"
+                ]
+                assert ({"type": "null"} in scalar["anyOf"]) is nullable
             assert plan_tool.annotations.read_only_hint is False
             assert plan_tool.annotations.destructive_hint is False
             assert set(plan_tool.input_schema["required"]) == {

@@ -94,7 +94,7 @@ class PersistentWritePlanStore:
         form: str,
         entry_id: str | None,
         current_values: dict[str, JsonScalar | None] | None,
-        proposed_values: dict[str, JsonScalar],
+        proposed_values: dict[str, JsonScalar | None],
         reason: str,
         precondition: str | None,
         values_fingerprint: str | None = None,
@@ -647,11 +647,17 @@ def _optional_string(payload: dict[str, Any], key: str) -> str | None:
 def _required_values(
     payload: dict[str, Any],
     key: str,
-) -> dict[str, JsonScalar]:
+) -> dict[str, JsonScalar | None]:
     value = payload.get(key)
     if not isinstance(value, dict):
         raise ValueError
-    return _validated_values(value)
+    if (
+        len(value) == 1
+        and None in value.values()
+        and all(isinstance(k, str) and k for k in value)
+    ):
+        return dict(value)
+    return dict(_validated_values(value))
 
 
 def _optional_values(
